@@ -85,34 +85,37 @@ function loadZip(){
  document.head.append(script);
  });
 }
-async function readMetadata(path){
+async function readMetadata(path,sha){
  const JSZip=await loadZip();
- const r=await fetch(href(path),{cache:deployed?'default':'no-store'});
+ const url=href(path)+(deployed&&sha?'?v='+encodeURIComponent(sha):'');
+ const r=await fetch(url,{cache:'no-store'});
  if(!r.ok)throw Error('MSCZ HTTP '+r.status);
  const zip=await JSZip.loadAsync(await r.arrayBuffer());
  let name;
  const container=zip.file('META-INF/container.xml');
  if(container){
  const doc=new DOMParser().parseFromString(await container.async('string'),'application/xml');
- name=doc.getElementsByTagName('rootfile')[0]?.getAttribute('full-path');
+ name=[...doc.getElementsByTagName('rootfile')]
+  .map(e=>e.getAttribute('full-path'))
+  .find(p=>p&&/^[^/]+\.mscx$/i.test(p)&&zip.file(p));
  }
  if(!name||!zip.file(name))name=Object.keys(zip.files).find(p=>/^[^/]+\.mscx$/i.test(p));
- if(!name)name=Object.keys(zip.files).find(p=>/\.mscx$/i.test(p));
+ if(!name)name=Object.keys(zip.files).find(p=>/\.mscx$/i.test(p)&&!/^Excerpts\//i.test(p));
  if(!name)throw Error('No MSCX in MSCZ');
  return parseMetadata(await zip.file(name).async('string'));
 }
 async function loadMetadata(entries){
  const shas=new Map(entries.map(e=>[e.path,e.sha]));
- const cache=deployed?(cached('scores-meta-v2')||{}):{};
+ const cache=deployed?(cached('scores-meta-v3')||{}):{};
  const files=[...groups.values()].flatMap(g=>g.sources);
  let cursor=0,done=0,failed=0;
  async function worker(){while(cursor<files.length){
  const f=files[cursor++],sha=shas.get(f.p);
- try{if(sha&&cache[f.p]?.sha===sha)f.meta=cache[f.p].meta;else{f.meta=await readMetadata(f.p);if(sha)cache[f.p]={sha,meta:f.meta}}}catch{failed++}
+ try{if(sha&&cache[f.p]?.sha===sha)f.meta=cache[f.p].meta;else{f.meta=await readMetadata(f.p,sha);if(sha)cache[f.p]={sha,meta:f.meta}}}catch(error){failed++;console.warn('Cannot read score metadata:',f.p,error)}
  done++;$('metadata-status').textContent='Reading score metadata: '+done+'/'+files.length;
  }}
  await Promise.all(Array.from({length:Math.min(4,files.length)},worker));
- if(deployed)save('scores-meta-v2',Object.fromEntries(files.filter(f=>cache[f.p]).map(f=>[f.p,cache[f.p]])));
+ if(deployed)save('scores-meta-v3',Object.fromEntries(files.filter(f=>cache[f.p]).map(f=>[f.p,cache[f.p]])));
  $('metadata-status').textContent=failed?failed+' score(s) could not be read; metadata may be incomplete.':'';
  refreshFilters();filterChanged(true);
 }
@@ -187,4 +190,5 @@ $('search').addEventListener('input',()=>filterChanged());
  loadNews();
 try{let data;try{const r=await fetch(api);if(!r.ok)throw Error('GitHub HTTP '+r.status);data=await r.json();if(data.truncated||!Array.isArray(data.tree))throw Error('Incomplete catalogue');try{localStorage.setItem('scores-tree',JSON.stringify(data))}catch{}}catch(e){const saved=localStorage.getItem('scores-tree');if(!saved)throw e;data=JSON.parse(saved)}const paths=data.tree.filter(x=>x.type==='blob'&&x.path.startsWith('Scores/')&&!x.path.split('/').some(y=>y.startsWith('.'))&&/\.(pdf|mscz)$/i.test(x.path)).map(x=>x.path);catalogue(paths);refreshFilters();const first=[...groups.keys()].sort(cmp)[0];if(first)show(groups.has(selected())?selected():first);else $('main').textContent='No score files found.';nav();loadMetadata(data.tree)}catch(e){$('status').textContent='Catalogue unavailable';$('main').textContent='Could not load the GitHub catalogue. '+e.message+' — please reload later.'}
 </script></body></html>
+
 
