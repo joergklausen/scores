@@ -15,6 +15,8 @@ nav small{display:block;color:#536879;font-size:11px;margin-top:3px;line-height:
 </style></head><body><header><h1>Music Scores Collection</h1><a id="repo-link" href="https://github.com/joergklausen/scores">GitHub repository</a></header><div id="news" role="status"><strong>News</strong><span id="news-message">Loading latest update…</span><a id="news-link" hidden>View commit</a></div><div class="layout"><aside><label for="search">Find a tune</label><input id="search" type="search" placeholder="Title, composer, category…"><div class="controls">
 <label for="category">Category</label><select id="category"><option value="">All categories</option></select>
 <label for="composer">Composer</label><select id="composer"><option value="">All composers</option></select>
+<label for="updated">Updated</label><select id="updated"><option value="">Any time</option><option value="1">Within 1 day</option><option value="7">Within 1 week</option><option value="30">Within 1 month</option></select>
+<p id="updated-status" class="muted" role="status" hidden style="margin:0"></p>
 <label for="group">Group by</label><select id="group"><option value="title">Title (A–Z)</option><option value="category">Category</option><option value="composer">Composer</option></select>
 <button id="reset" type="button">Clear filters</button></div><p id="metadata-status" class="muted" role="status"></p><p id="status" class="muted" role="status">Loading catalogue…</p><nav id="nav" aria-label="Tune list"></nav></aside><main id="main"><p>Select a tune to view its scores and parts.</p></main></div>
 <script type="module">
@@ -119,6 +121,8 @@ async function loadMetadata(entries){
  $('metadata-status').textContent=failed?failed+' score(s) could not be read; metadata may be incomplete.':'';
  refreshFilters();filterChanged(true);
 }
+const validSha=sha=>/^[0-9a-f]{40}$/i.test(sha||'');
+const newsDate=value=>{const d=new Date(value);return value&&!Number.isNaN(d.getTime())?d.toLocaleDateString('en-GB',{year:'numeric',month:'short',day:'numeric'}):''};
 async function loadNews(){
  let news,stale=false;
  try{
@@ -146,12 +150,74 @@ function refreshFilters(){
  if(values.includes(previous))select.value=previous;
  }
 }
+// Use Git commit history, not MuseScore creation dates or browser download dates.
+const dayMs=86400000;
+const updateCacheKey='scores-changed-files-v1:'+owner+'/'+repository;
+let updatesReady=false,updatesLoading=false,lastUpdatedByPath=new Map();
+const scorePath=p=>typeof p==='string'&&p.startsWith('Scores/')&&!p.split('/').some(part=>part.startsWith('.'))&&/\.(pdf|mscz)$/i.test(p);
+function lastUpdated(g){
+ return Math.max(0,...[...g.sources,...g.files].map(f=>lastUpdatedByPath.get(f.p)||0));
+}
+async function historyPages(path,params,getRows){
+ const all=[];let page=1;
+ while(true){
+  const query=new URLSearchParams({...params,per_page:'100',page:String(page)});
+  const response=await fetch(repoApi+path+'?'+query,{cache:'no-cache'});
+  if(!response.ok)throw Error('GitHub HTTP '+response.status);
+  const rows=getRows(await response.json());
+  if(!Array.isArray(rows))throw Error('Invalid history response');
+  all.push(...rows);
+  const links=response.headers.get('Link');
+  if(links!==null?!links.includes('rel="next"'):rows.length<100)break;
+  page++;
+ }
+ return all;
+}
+async function loadRecentUpdates(){
+ if(updatesReady||updatesLoading)return;
+ updatesLoading=true;
+ const control=$('updated'),status=$('updated-status');
+ control.disabled=true;status.hidden=false;status.textContent='Reading recent score changes…';
+ try{
+  const since=new Date(Date.now()-30*dayMs).toISOString();
+  const commits=await historyPages('/commits',{sha:'main',path:'Scores',since},rows=>rows);
+  const seen=new Set(),changes=new Map(),oldCache=cached(updateCacheKey)||{},newCache={};
+  let done=0;
+  for(const commit of commits){
+   const sha=commit.sha,date=Date.parse(commit.commit?.committer?.date||commit.commit?.author?.date);
+   if(!validSha(sha)||!Number.isFinite(date))throw Error('Invalid score commit metadata');
+   if(seen.has(sha))continue;seen.add(sha);
+   let paths=oldCache[sha];
+   if(!Array.isArray(paths)){
+    const files=await historyPages('/commits/'+sha,{},item=>item.files);
+    paths=[...new Set(files.filter(f=>f.status!=='removed'&&scorePath(f.filename)).map(f=>f.filename))];
+   }
+   newCache[sha]=paths;
+   for(const path of paths)changes.set(path,Math.max(changes.get(path)||0,date));
+   status.textContent='Reading score changes: '+(++done)+' / '+commits.length;
+  }
+  lastUpdatedByPath=changes;updatesReady=true;save(updateCacheKey,newCache);
+  status.textContent='Based on Git commit dates (rolling 24 h / 7 / 30 days).';
+  status.hidden=!control.value;
+ }catch(error){
+  // Do not silently show an incomplete set of scores as if it were complete.
+  control.value='';
+  status.textContent='Could not load score update history. Select a period to retry.';
+  console.warn('Cannot load score update history:',error);
+ }finally{updatesLoading=false;control.disabled=false;filterChanged(true)}
+}
+function updatedChanged(){
+ if($('updated').value&&!updatesReady){loadRecentUpdates();return}
+ $('updated-status').hidden=!$('updated').value;
+ filterChanged();
+}
 function matching(){
- const q=clean($('search').value).toLowerCase(), cat=$('category').value, composer=$('composer').value;
+ const q=clean($('search').value).toLowerCase(), cat=$('category').value, composer=$('composer').value, days=Number($('updated').value);
+ const cutoff=days&&updatesReady?Date.now()-days*dayMs:0;
  return [...groups].filter(([key,g])=>{
  const c=categories(g).values, composersList=composers(g);
  const searchable=[g.title,...c,...composersList,...g.sources.map(f=>pretty(f.s))].join(' ').toLowerCase();
- return (!cat||c.includes(cat))&&(!composer||composersList.includes(composer))&&q.split(/\s+/).every(word=>searchable.includes(word));
+ return (!cutoff||lastUpdated(g)>=cutoff)&&(!cat||c.includes(cat))&&(!composer||composersList.includes(composer))&&q.split(/\s+/).every(word=>searchable.includes(word));
  }).sort((a,b)=>cmp(a[1].title,b[1].title));
 }
 function nav(){
@@ -166,6 +232,7 @@ function nav(){
  for(const [key,g] of items){
  const b=el('button',g.title);b.type='button';b.setAttribute('aria-current',String(key===active));
  b.append(el('small',[...composers(g),...categories(g).values.map(c=>c+(categories(g).provisional&&c!==unknownCategory?' (suggested)':''))].join(' · ')));
+ if(updatesReady&&$('updated').value&&lastUpdated(g))b.append(el('small','Updated '+newsDate(lastUpdated(g))));
  b.onclick=()=>{if(location.hash!=='#'+encodeURIComponent(key))location.hash=encodeURIComponent(key);show(key)};
  n.append(b);
  }}
@@ -185,10 +252,12 @@ function show(key){if(!groups.has(key)||active===key)return;active=key;nav();con
 function selected(){try{return decodeURIComponent(location.hash.slice(1))}catch{return ''}}
 $('search').addEventListener('input',()=>filterChanged());
  for(const id of ['category','composer','group'])$(id).addEventListener('change',()=>filterChanged());
- $('reset').addEventListener('click',()=>{$('search').value='';$('category').value='';$('composer').value='';filterChanged()});
+ $('updated').addEventListener('change',updatedChanged);
+ $('reset').addEventListener('click',()=>{$('search').value='';$('category').value='';$('composer').value='';$('updated').value='';$('updated-status').hidden=true;filterChanged()});
  window.addEventListener('hashchange',()=>{const key=selected();if(groups.has(key)&&matching().some(([k])=>k===key))show(key)});
  loadNews();
 try{let data;try{const r=await fetch(api);if(!r.ok)throw Error('GitHub HTTP '+r.status);data=await r.json();if(data.truncated||!Array.isArray(data.tree))throw Error('Incomplete catalogue');try{localStorage.setItem('scores-tree',JSON.stringify(data))}catch{}}catch(e){const saved=localStorage.getItem('scores-tree');if(!saved)throw e;data=JSON.parse(saved)}const paths=data.tree.filter(x=>x.type==='blob'&&x.path.startsWith('Scores/')&&!x.path.split('/').some(y=>y.startsWith('.'))&&/\.(pdf|mscz)$/i.test(x.path)).map(x=>x.path);catalogue(paths);refreshFilters();const first=[...groups.keys()].sort(cmp)[0];if(first)show(groups.has(selected())?selected():first);else $('main').textContent='No score files found.';nav();loadMetadata(data.tree)}catch(e){$('status').textContent='Catalogue unavailable';$('main').textContent='Could not load the GitHub catalogue. '+e.message+' — please reload later.'}
 </script></body></html>
+
 
 
